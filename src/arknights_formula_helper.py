@@ -184,18 +184,24 @@ class Engine:
         self._transform_mode = transform_mode
         self._io_mode = io_mode
 
-    def run(self, formula: str, poke: Optional[str] = None) -> str:
+    def run(
+            self,
+            formula: str,
+            poke: Optional[str] = None,
+            let_body_override: Optional[str] = None,
+        ) -> str:
         start_time = time.perf_counter()
         results = []
-        pokers = self._get_available_pokers(poke_literal=poke)
+        overriders = self._get_available_overriders(
+            poke_literal=poke, let_body_override_literal=let_body_override)
         sub_formulas = self._split(formula)
         for sub_formula in sub_formulas:
             if len(sub_formula) > 0:
                 sub_formula = self._unescape(sub_formula)
                 for visitor in self._visitors:
                     visitor.run(sub_formula)
-                for poker in pokers:
-                    sub_formula = poker.run(sub_formula)
+                for overrider in overriders:
+                    sub_formula = overrider.run(sub_formula)
                 for transformer in self._transformers:
                     sub_formula = transformer.run(sub_formula)
             results.append(sub_formula)
@@ -213,22 +219,35 @@ class Engine:
             RegexValidator(transform_mode, io_mode),
         ]
 
-    def _get_available_pokers(self, poke_literal: Optional[str]) -> Iterable["Poker"]:
-        if poke_literal is None:
+    def _get_available_overriders(
+            self, poke_literal: Optional[str], let_body_override_literal: Optional[str]
+        ) -> Iterable["Overrider"]:
+        if poke_literal is None and let_body_override_literal is None:
             return []
-        else:
+        elif poke_literal is not None and let_body_override_literal is None:
             Assert.true(
                 self._transform_mode.from_damage(),
                 "Poking is only supported when transforming from damage"
             )
             return [
-                PrePokerSubjectInjector(),
+                PreOverrideSubjectInjector(),
                 PhysicalDamagePoker(poke_literal),
                 MagicalDamagePoker(poke_literal),
                 TrueDamagePoker(poke_literal),
                 ElementalDamagePoker(poke_literal),
                 DefaultElementalDamagePoker(poke_literal),
             ]
+        elif poke_literal is None and let_body_override_literal is not None:
+            Assert.true(
+                self._transform_mode.from_damage(),
+                "Let body overriding is only supported when transforming from damage"
+            )
+            return [
+                PreOverrideSubjectInjector(),
+                LetBindingBodyOverrider(let_body_override_literal),
+            ]
+        else:
+            Assert.fail("Poking and let body overriding cannot be used together")
 
     def _get_available_transformers(
             self,
@@ -653,7 +672,7 @@ class FormulaContext:
         self._summon_ids = tuple(summon_ids)
         self._operators = tuple(Operator(operator_id) for operator_id in operator_ids)
         self._summons = tuple(Summon(summon_id) for summon_id in summon_ids)
-        self._subject_ids = tuple(set(
+        self._subject_ids = tuple(dict.fromkeys(
             any_id
             for any_ids in (operator_ids, summon_ids)
             for any_id in any_ids
@@ -1529,10 +1548,10 @@ class Transformer:
         )
 
     def _get_operator_ids(self, formula: str) -> Sequence[str]:
-        return tuple(set(self._get_ids(formula, self._operator_id_pattern)))
+        return tuple(dict.fromkeys(self._get_ids(formula, self._operator_id_pattern)))
 
     def _get_summon_ids(self, formula: str) -> Sequence[str]:
-        return tuple(set(self._get_ids(formula, self._summon_id_pattern)))
+        return tuple(dict.fromkeys(self._get_ids(formula, self._summon_id_pattern)))
 
     def _get_ids(self, formula: str, pattern: re.Pattern) -> Iterable[str]:
         matches = re.finditer(pattern, formula)
@@ -2582,11 +2601,9 @@ class AutomaticSkillBuffInjector(BuffInjector):
                 subpattern_name="skill_automatic_main",
             )
         elif self._generation_target == GenerationTarget.JAVASCRIPT:
-            # complex skill control (gain Y sp per X second) not yet supported
-            # for javascript target
             context.replace(
-                f'({max_sp}/(1{recovery}))',
-                subpattern_name="skill_automatic_main"
+                f'EXAUTOCD({max_sp},0{recovery},BuffDamageSkillPointSupplyAutomatic)',
+                subpattern_name="skill_automatic_main",
             )
         else:
             Assert.never()
@@ -2622,18 +2639,15 @@ class OffensiveSkillAttackCountInjector(Transformer):
         attack_count = context.match.group("skill_offensive_attack_count")
         if self._generation_target == GenerationTarget.EXCEL:
             context.replace(
-                f'ROUNDDOWN(((MATCH({attack_count}-0.00001,'
+                f'(((MATCH({attack_count}-0.00001,'
                 f'INDEX(AttackSkill!$A$1:$DA$1200,0,{attack_span}*30),1)+1)/30)'
-                f'/{attack_span},0)',
+                f'/{attack_span})',
                 subpattern_name="skill_offensive_attack_main",
             )
         elif self._generation_target == GenerationTarget.JAVASCRIPT:
-            # complex skill control (gain Y sp per X second) not yet supported
-            # for javascript target
             context.replace(
-                f'({attack_count})',
+                f'EXATTACKCDCOUNT({attack_count},{attack_span},BuffDamageSkillPointSupplyOffensive)',
                 subpattern_name="skill_offensive_attack_main",
-                allow_shorten=True
             )
         else:
             Assert.never()
@@ -2674,12 +2688,9 @@ class OffensiveSkillInjector(Transformer):
                 subpattern_name="skill_offensive_main",
             )
         elif self._generation_target == GenerationTarget.JAVASCRIPT:
-            # complex skill control (gain Y sp per X second) not yet supported
-            # for javascript target
             context.replace(
-                f'({max_sp}*{attack_span})',
+                f'EXATTACKCD({max_sp},{attack_span},BuffDamageSkillPointSupplyOffensive)',
                 subpattern_name="skill_offensive_main",
-                allow_shorten=True
             )
         else:
             Assert.never()
@@ -3282,7 +3293,7 @@ class EnduranceFormulaGenerator(WholeTransformer):
 =IFS(
   ${invalidate_condition},NA(),
   OR(EnemyDamagePerHit=0,EnemyAttackSpan=0),0,
-  EnemyDamagePerHit/EnemyAttackSpan>1500,1/0,
+  ${endurance}/EnemyAttackSpan>1500,1/0,
   ${endurance_without_damage_final_ratio}<=(BuffCoverCrystalBarrierValue+${crystal_barrier}),0,
   ${endurance_without_evasion}*BuffCoverDamageDelayRatio>=${health},1500,
   TRUE,(${endurance}/(ROUND((EnemyAttackSpan/(MAX(100-${attack_speed_loss},20)/100))*30,0)/30))
@@ -3479,71 +3490,64 @@ class ReturnPredicateRemover(Transformer):
         ]
 
 
-class LetBindingTranslator(Transformer):
+class LetBinding:
     class SyntaxError(ValueError):
         """Error indicating illegal let binding syntax"""
         pass
 
-    def __init__(self, generation_target: GenerationTarget):
+    def __init__(
+            self, *,
+            definitions: list[tuple[str, str]], body: str,
+            start_index: int, end_index: int,
+            body_start_index: int, body_end_index: int,
+            base_indent: int, body_indent: int,
+        ):
+        self.definitions = definitions
+        self.body = body
+        self.start_index = start_index
+        self.end_index = end_index
+        self.body_start_index = body_start_index
+        self.body_end_index = body_end_index
+        self.base_indent = base_indent
+        self.body_indent = body_indent
+
+    @classmethod
+    def parse(cls, formula: str, let_start_index: int) -> "LetBinding":
+        move_when, move_until, back_when, back_until = cls._get_movers(formula)
+        index = let_start_index + 4  # LET(
         Assert.true(
-            generation_target == GenerationTarget.JAVASCRIPT,
-            "Let binding translator only supports JavaScript target"
-        )
-        super().__init__()
-
-    @Assert.override(Transformer)
-    def _get_pattern(self) -> re.Pattern:
-        return re.compile(r'\bLET\b\(', re.M | re.X)
-
-    @Assert.override(Transformer)
-    def _ensure_valid(self, match: re.Match) -> None:
-        return
-
-    @Assert.override(Transformer)
-    def _get_passes(self) -> Iterable[Callable[[MatchContext], None]]:
-        return [
-            self._translate,
-        ]
-
-    def _translate(self, context: MatchContext) -> None:
-        move_when, move_until, back_when, back_until = (
-            self._get_movers(context.original_formula)
-        )
-        let_start_index = context.match.start()
-        index = context.match.end()
-        Assert.true(
-            context.original_formula[index] == "\n",
-            self.SyntaxError("Expect a new line after `LET(`")
+            formula[index] == "\n",
+            cls.SyntaxError("Expect a new line after `LET(`")
         )
         back_index, _ = back_until(" \n^", index - 1)
         _, base_indent = back_when(" ^", back_index)
         index += 1
-        definition_pairs = []
+        definition_pairs: list[tuple[str, str]] = []
         # find variable definitions
         while True:
             start_index, indent = move_when(" ", index)
             Assert.true(
                 base_indent < indent,
-                self.SyntaxError("Expect LET() to have deeper indent than outside")
+                cls.SyntaxError("Expect LET() to have deeper indent than outside")
             )
             line_end_index, _ = move_until("\n", start_index)
-            line = context.original_formula[start_index:line_end_index]
+            line = formula[start_index:line_end_index]
             comma_index, _ = move_until(",\n", start_index)
-            before_comma = context.original_formula[start_index:comma_index]
+            before_comma = formula[start_index:comma_index]
             if (
                 line == "(" or
-                context.original_formula[comma_index] == "\n" or
-                (context.original_formula[comma_index] == "," and "(" in before_comma)
+                formula[comma_index] == "\n" or
+                (formula[comma_index] == "," and "(" in before_comma)
             ):
                 # finished variable definitions
                 Assert.true(
                     len(definition_pairs) >= 1,
-                    self.SyntaxError("Expect at least one variable definition in let binding")
+                    cls.SyntaxError("Expect at least one variable definition in let binding")
                 )
                 let_body_indent = indent
                 break
             var_end_index, _ = move_until(",", start_index)
-            variable_name = context.original_formula[start_index:var_end_index]
+            variable_name = formula[start_index:var_end_index]
             # get full variable definition
             definition_index = var_end_index
             while True:
@@ -3552,10 +3556,10 @@ class LetBindingTranslator(Transformer):
                 next_start_index, next_indent = move_when(" ", line_end_index + 1)
                 if indent == next_indent:
                     next_line_end_index, _ = move_until("\n", next_start_index)
-                    next_line = context.original_formula[next_start_index:next_line_end_index]
+                    next_line = formula[next_start_index:next_line_end_index]
                     Assert.true(
                         len(next_line) >= 1,
-                        self.SyntaxError("Expect non-empty line in let binding")
+                        cls.SyntaxError("Expect non-empty line in let binding")
                     )
                     if definition_index == var_end_index:
                         if next_line == "(":
@@ -3576,7 +3580,7 @@ class LetBindingTranslator(Transformer):
                             definition_index = line_end_index
                             break
                         else:
-                            Assert.fail(self.SyntaxError(
+                            Assert.fail(cls.SyntaxError(
                                 "Expect next line of let variable to be either `(` "
                                 f"or another variable, got `{next_line}`"
                             ))
@@ -3586,7 +3590,7 @@ class LetBindingTranslator(Transformer):
                             definition_index = next_line_end_index
                             break
                         else:
-                            Assert.fail(self.SyntaxError(
+                            Assert.fail(cls.SyntaxError(
                                 "Expect let variable definition to end with `),`, "
                                 f"got `{next_line}`"
                             ))
@@ -3595,14 +3599,14 @@ class LetBindingTranslator(Transformer):
                     definition_index = line_end_index
                     continue
                 else:
-                    Assert.fail(self.SyntaxError(
+                    Assert.fail(cls.SyntaxError(
                         "Expect LET() variable definition to have deeper indent than outside"
                     ))
             Assert.true(
-                context.original_formula[definition_index - 1] == ",",
-                self.SyntaxError("Expect `,` after variable definition in let binding")
+                formula[definition_index - 1] == ",",
+                cls.SyntaxError("Expect `,` after variable definition in let binding")
             )
-            definition = context.original_formula[var_end_index + 1 : definition_index - 1].strip()
+            definition = formula[var_end_index + 1 : definition_index - 1].strip()
             definition_pairs.append((variable_name, definition))
             index = definition_index + 1
         # find let body
@@ -3619,33 +3623,35 @@ class LetBindingTranslator(Transformer):
                 continue
             _, indent = back_when(" ", start_index)
             if let_body_indent == indent:
-                let_body_end = context.original_formula[start_index+1:line_end_strip_index+1]
+                let_body_end = formula[start_index+1:line_end_strip_index+1]
                 if let_body_end != ")":
                     Assert.true(
                         let_body_end.startswith(")") and not let_body_end.endswith("("),
-                        self.SyntaxError(f"Expect let body to end with `)`, got `{let_body_end}`")
+                        cls.SyntaxError(f"Expect let body to end with `)`, got `{let_body_end}`")
                     )
                     print(f"SyntaxWarning: Expect let body to end with `)`, got `{let_body_end}`")
                 index = line_end_index
                 break
             index = line_end_index + 1
         let_body_end_index = index
-        let_body = context.original_formula[let_body_start_index:let_body_end_index]
+        let_body = formula[let_body_start_index:let_body_end_index]
         # find the end of the whole let part
         index, _ = move_when(" ", index + 1)
         index, _ = move_until(")", index)
         let_end_index = index + 1
-        # generate result
-        let_function_body = "\n"
-        let_function_body_indent = " " * let_body_indent
-        let_indent = " " * base_indent
-        for var, definition in definition_pairs:
-            let_function_body += let_function_body_indent + f"const {var}={definition}\n"
-        let_function_body += let_function_body_indent + f"return {let_body}\n"
-        let_function = f"(function(){{{let_function_body}{let_indent}}})()"
-        context.replace_by_index(let_function, let_start_index, let_end_index)
+        return cls(
+            definitions=definition_pairs,
+            body=let_body,
+            start_index=let_start_index,
+            end_index=let_end_index,
+            body_start_index=let_body_start_index,
+            body_end_index=let_body_end_index,
+            base_indent=base_indent,
+            body_indent=let_body_indent,
+        )
 
-    def _get_movers(self, formula: str) -> tuple[
+    @staticmethod
+    def _get_movers(formula: str) -> tuple[
             Callable[[str, int], tuple[int, int]],
             Callable[[str, int], tuple[int, int]],
             Callable[[str, int], tuple[int, int]],
@@ -3707,6 +3713,44 @@ class LetBindingTranslator(Transformer):
         back_when = lambda char, start: _back_when(formula, char, start)
         back_until = lambda char, start: _back_until(formula, char, start)
         return move_when, move_until, back_when, back_until
+
+
+class LetBindingTranslator(Transformer):
+    def __init__(self, generation_target: GenerationTarget):
+        Assert.true(
+            generation_target == GenerationTarget.JAVASCRIPT,
+            "Let binding translator only supports JavaScript target"
+        )
+        super().__init__()
+
+    @Assert.override(Transformer)
+    def _get_pattern(self) -> re.Pattern:
+        return re.compile(_let_binding_regex, re.M | re.X)
+
+    @Assert.override(Transformer)
+    def _ensure_valid(self, match: re.Match) -> None:
+        return
+
+    @Assert.override(Transformer)
+    def _get_passes(self) -> Iterable[Callable[[MatchContext], None]]:
+        return [
+            self._translate,
+        ]
+
+    def _translate(self, context: MatchContext) -> None:
+        let_binding = LetBinding.parse(context.original_formula, context.match.start())
+        let_function_body = "\n"
+        let_function_body_indent = " " * let_binding.body_indent
+        let_indent = " " * let_binding.base_indent
+        for var, definition in let_binding.definitions:
+            let_function_body += let_function_body_indent + f"const {var}={definition}\n"
+        let_function_body += let_function_body_indent + f"return {let_binding.body}\n"
+        let_function = f"(function(){{{let_function_body}{let_indent}}})()"
+        context.replace_by_index(
+            text=let_function,
+            start=let_binding.start_index,
+            end=let_binding.end_index,
+        )
 
 
 class MultiLineStringTranslator(WholeTransformer):
@@ -3775,7 +3819,45 @@ class EqualSignTranslator(WholeTransformer):
         ]
 
 
-class Poker(Transformer):
+class Overrider(Transformer):
+    def __init__(self):
+        super().__init__()
+
+
+class LetBindingBodyOverrider(Overrider):
+    def __init__(self, override_literal: str):
+        self._override_literal = override_literal
+        super().__init__()
+
+    @Assert.override(Transformer)
+    def _get_pattern(self) -> re.Pattern:
+        return re.compile(_let_binding_regex, re.M | re.X)
+
+    @Assert.override(Transformer)
+    def _ensure_valid(self, match: re.Match) -> None:
+        return
+
+    @Assert.override(Transformer)
+    def _get_passes(self) -> Iterable[Callable[[MatchContext], None]]:
+        return [
+            self._override,
+        ]
+
+    def _override(self, context: MatchContext) -> None:
+        let_binding = LetBinding.parse(context.original_formula, context.match.start())
+        outer_indent = " " * let_binding.body_indent
+        inner_indent = " " * (
+            let_binding.body_indent + (let_binding.body_indent - let_binding.base_indent)
+        )
+        context.replace_by_index(
+            text=f"(\n{inner_indent}{self._override_literal}\n{outer_indent})",
+            start=let_binding.body_start_index,
+            end=let_binding.body_end_index,
+            allow_shorten=True,
+        )
+
+
+class Poker(Overrider):
     def __init__(self, poke_literal: str):
         self._poke_literal = self._standardize(poke_literal)
         super().__init__()
@@ -3844,7 +3926,7 @@ class DefaultElementalDamagePoker(Poker):
         return re.compile(_default_elemental_damage_regex, re.M | re.X)
 
 
-class PrePokerSubjectInjector(WholeTransformer):
+class PreOverrideSubjectInjector(WholeTransformer):
     @Assert.override(Transformer)
     def _get_passes(self) -> Iterable[Callable[[MatchContext], None]]:
         return [
@@ -4157,8 +4239,8 @@ class JavaScriptTarget:
         "BuffDamageEnemyResistanceIgnoreValue": "controlBuffDamageEnemyResistanceIgnoreValue",
         "BuffDamageEnemyResistanceIgnoreRatio": "controlBuffDamageEnemyResistanceIgnoreRatio",
         "BuffDamageMonoEncouragedAttackFinalValue": "controlBuffDamageMonoEncouragedAttackFinalValue",
-        "BuffDamageMonoEnergizedAttackFirstRatio": "controlBuffDamageMonoEnergizedAttackFirstValue",
-        "BuffDamageMonoEnergizedAttackFirstRatioMelee": "controlBuffDamageMonoEnergizedAttackFirstValueMelee",
+        "BuffDamageMonoEnergizedAttackFirstRatio": "controlBuffDamageMonoEnergizedAttackFirstRatio",
+        "BuffDamageMonoEnergizedAttackFirstRatioMelee": "controlBuffDamageMonoEnergizedAttackFirstRatioMelee",
         "BuffDamageMonoEnemyStolenDefenseLossValue": "controlBuffDamageMonoEnemyStolenDefenseLossValue",
         "BuffDamageMonoEnemyFrozenResistanceLossValue": "controlBuffDamageMonoEnemyFrozenResistanceLossValue",
         "BuffDamageMonoEnemyVulnerableFinalRatio": "controlBuffDamageMonoEnemyVulnerableFinalRatio",
@@ -4181,6 +4263,9 @@ class JavaScriptTarget:
         "BuffDamageSkillPointSupplyEnablesAutomatic": "controlBuffDamageSkillPointSupplyEnablesAutomatic",
         "BuffDamageSkillPointSupplyEnablesOffensive": "controlBuffDamageSkillPointSupplyEnablesOffensive",
         "BuffDamageSkillPointSupplyEnablesDefensive": "controlBuffDamageSkillPointSupplyEnablesDefensive",
+
+        "BuffDamageSkillPointSupplyAutomatic": "controlBuffDamageSkillPointSupplyAutomatic",
+        "BuffDamageSkillPointSupplyOffensive": "controlBuffDamageSkillPointSupplyOffensive",
     }
 
 
@@ -4997,6 +5082,8 @@ _endurance_attack_speed_loss_regex = r"""
   )*)
 \s*\)
 """
+
+_let_binding_regex = r'\bLET\b\('
 
 if __name__ == "__main__":
     main()
